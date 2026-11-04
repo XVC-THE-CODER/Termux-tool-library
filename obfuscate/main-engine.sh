@@ -181,9 +181,10 @@ local function {b91_decode_func}(str)
     return table.concat(out)
 end
 local {ent_var}={b91_decode_func}({full_b91_var})
-local {code_var}={ent_var}:gsub("&#(%d+);",function(n) return string.char(tonumber(n)) end):gsub("\\u{{(%x+)}}",function(n) return string.char(tonumber(n,16)) end)
+local {code_var}={ent_var}:gsub("&#(%d+);",function(n) return string.char(tonumber(n)) end):gsub("\\\\u{{(%x+)}}",function(n) return string.char(tonumber(n,16)) end)
 local _load=loadstring or load
-local _ok,_fn=pcall(_load,{code_var},nil,SAFE_ENV)
+local _ok,_fn=pcall(_load,{code_var},"chunk",SAFE_ENV)
+if not (_ok and _fn) then _ok,_fn=pcall(_load,{code_var}) end
 if _ok and _fn then pcall(_fn) end"""
     return obf_snippet
 
@@ -201,8 +202,8 @@ def obfuscate_file(input_path, output_path, damage, anti_bug, short_byte, minify
     master_wrapper = f'''
 local SAFE_ENV = (function()
     local _G_REAL = _G
-    local rawget, setmetatable, pairs = rawget, setmetatable, pairs
-    local upk = rawget(_G_REAL, "unpack") or (table and table.unpack) or function(t, i, j) return unpack(t, i, j) end
+    local rawget, setmetatable = rawget, setmetatable
+    local upk = rawget(_G_REAL, "unpack") or (rawget(_G_REAL, "table") and rawget(_G_REAL, "table").unpack) or function(t, i, j) return unpack(t, i, j) end
     local REAL = {{
         print = rawget(_G_REAL, "print"),
         warn = rawget(_G_REAL, "warn"),
@@ -221,7 +222,11 @@ local SAFE_ENV = (function()
         string = rawget(_G_REAL, "string"),
         table = rawget(_G_REAL, "table"),
         coroutine = rawget(_G_REAL, "coroutine"),
-        os = rawget(_G_REAL, "os")
+        os = rawget(_G_REAL, "os"),
+        getfenv = rawget(_G_REAL, "getfenv"),
+        setfenv = rawget(_G_REAL, "setfenv"),
+        _G = _G_REAL,
+        _VERSION = rawget(_G_REAL, "_VERSION")
     }}
     return setmetatable({{}}, {{
         __index = function(_, k) return REAL[k] end,
@@ -284,7 +289,7 @@ local function getClues(key)
     local middle=string.sub(key,5,8)
     local back=string.sub(key,9,12)
     local countUpper, countLower, countDigit, countSymbol = 0,0,0,0
-    local posUpper, posLower = {{}},{{}}
+    local posUpper, posLower = {{}}, {{}}
     for i=1,#key do
         local c = string.sub(key, i, i)
         if c:match("%u") then countUpper = countUpper + 1 table.insert(posUpper, i)
@@ -332,16 +337,17 @@ _blocks[1] = function()
 end
 
 _blocks[2] = function()
-    local a = string.byte("\\u{{61}}") - 97
-    local b = string.byte("\\u{{62}}") - 97
-    local c = string.byte("\\u{{63}}") - 97
+    local a = string.byte("a") - 97
+    local b = string.byte("b") - 97
+    local c = string.byte("c") - 97
     local calc = math.floor(math.sqrt((a + b + c + k) * 100))
     print("[CFF] Math check: " .. calc)
     return 103
 end
 
 _blocks[3] = function()
-    if os.getenv("RENUX_TEST") == "1" then
+    local isTest = (os.getenv and os.getenv("RENUX_TEST") == "1")
+    if isTest then
         _G.RenuxKey = genKey(math.floor(os.time()/60))
     end
     print("[CFF] Enter 12-digit timed key (valid 1 min)")
@@ -355,7 +361,7 @@ _blocks[3] = function()
         print("Front 4: type=" .. clues.frontType .. " | Middle 4: type=" .. clues.middleType .. " | Back 4: type=" .. clues.backType)
         print("Count Upper: " .. clues.countUpper .. " Lower: " .. clues.countLower .. " Digit: " .. clues.countDigit .. " Symbol: " .. clues.countSymbol)
         print("Pos Upper: " .. table.concat(clues.posUpper, ",") .. " Pos Lower: " .. table.concat(clues.posLower, ","))
-        if os.getenv("RENUX_TEST") == "1" then
+        if isTest then
             return 104
         end
         return 103
@@ -417,9 +423,9 @@ end
         lines = []
         for line in final_code.splitlines():
             stripped = line.strip()
-            if stripped and not stripped.startswith("--"):
+            if stripped:
                 lines.append(stripped)
-        final_code = "; ".join(lines)
+        final_code = "\n".join(lines)
 
     if anti_bug == "on":
         while True:
@@ -442,6 +448,10 @@ end
                     print(f"SYNTAX FAIL: {res_syntax.stderr[:500]}")
                     os.unlink(tf_path)
                     return False
+            except FileNotFoundError:
+                try: os.unlink(tf_path)
+                except: pass
+                break
             except Exception as e:
                 try: os.unlink(tf_path)
                 except: pass
@@ -557,14 +567,11 @@ handle_start() {
     if [ ! -f "$PROJECT_FILE" ]; then
         echo 'print("Hello from custom script!")' > "$PROJECT_FILE"
     fi
-    
     nano "$PROJECT_FILE"
-    
     if [ ! -s "$PROJECT_FILE" ]; then 
         echo -e "${RED}[fail] file is empty${RESET}"
         return
     fi
-    
     do_obfuscate
 }
 
