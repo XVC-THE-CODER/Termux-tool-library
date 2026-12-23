@@ -7,623 +7,691 @@ CYN='\033[1;36m'
 WHT='\033[1;37m'
 RST='\033[0m'
 
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
+
 MODE_ARG="${1:-MAX}"
 case "$(echo "$MODE_ARG" | tr '[:lower:]' '[:upper:]')" in
   MEDIUM|MED|M) WORK_MODE="MEDIUM" ;;
-  *) WORK_MODE="MAX" ;;
+  MAX|H|HIGH) WORK_MODE="MAX" ;;
+  *)
+    echo -e "${RED}[!] Mode tidak valid: '$MODE_ARG'. Gunakan MEDIUM atau MAX.${RST}"
+    exit 1
+    ;;
 esac
 
-BRAND=$(getprop ro.product.brand 2>/dev/null)
-MODEL=$(getprop ro.product.model 2>/dev/null)
-BOARD=$(getprop ro.board.platform 2>/dev/null)
-[ -z "$BOARD" ] && BOARD=$(getprop ro.hardware 2>/dev/null)
-MEM_KB=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null)
-MEM_GB=$((${MEM_KB:-0} / 1024 / 1024))
-[ -z "$BRAND" ] && BRAND="Generic"
-[ -z "$MODEL" ] && MODEL="Device"
-[ -z "$BOARD" ] && BOARD="unknown"
+PING_TARGET="${PING_TARGET:-1.1.1.1}"
+MONITOR_INTERVAL="${MONITOR_INTERVAL:-20}"
+case "$MONITOR_INTERVAL" in
+  ''|*[!0-9]*) MONITOR_INTERVAL=20 ;;
+esac
+[ "$MONITOR_INTERVAL" -lt 5 ] && MONITOR_INTERVAL=5
 
-CACHE_DIR="$HOME/.cache/boost_v31"
-LOG_FILE="$CACHE_DIR/boost.log"
-PROXY_DIR="$CACHE_DIR/proxy"
+STATE_DIR="$HOME/.local/state/boost_v34"
+BACKUP_DIR="$STATE_DIR/backup_$$"
+MARKER_DIR="$STATE_DIR/markers"
+CACHE_DIR="$HOME/.cache/boost_v34"
 LOCK_DIR="$CACHE_DIR/locks"
-mkdir -p "$CACHE_DIR" "$PROXY_DIR" "$LOCK_DIR"
-touch "$LOG_FILE"
+LOG_FILE="$CACHE_DIR/boost.log"
+PID_FILE="$STATE_DIR/boost.pid"
+GAMES_FILE="$STATE_DIR/games.txt"
+BG_FILE="$STATE_DIR/bg_targets.txt"
 
-MODULES="local_vpn bg_killer anti_lag block_ads ping_boost wifi_boost cpu_gpu game_loader map_gen cache_clean cooler ram_boost thermal dns_boost sensor audio"
+mkdir -p "$STATE_DIR" "$BACKUP_DIR" "$MARKER_DIR" "$CACHE_DIR" "$LOCK_DIR"
+: > "$LOG_FILE"
 
-init_state() {
-  mkdir -p "$CACHE_DIR" "$PROXY_DIR" "$LOCK_DIR"
-  for mod in $MODULES; do
-    echo "idle" > "$CACHE_DIR/$mod.status" 2>/dev/null
-  done
-  echo "INIT" > "$CACHE_DIR/wifi_mode.txt" 2>/dev/null
-  echo "AUTO" > "$CACHE_DIR/cooler_info.txt" 2>/dev/null
-  echo "RED -> SLOT-1" > "$PROXY_DIR/signal.txt" 2>/dev/null
-  echo "1" > "$PROXY_DIR/slot_ptr.txt" 2>/dev/null
-  echo "NET:AUTO" > "$CACHE_DIR/net_type.txt" 2>/dev/null
-  echo "READY" > "$CACHE_DIR/last_summary.txt" 2>/dev/null
-  echo "0" > "$CACHE_DIR/ping.txt" 2>/dev/null
-}
-
-init_state
-
-if [ "$MEM_GB" -le 4 ]; then
-  TIER=1; TIER_NAME="LOW"; BOOST_POWER="50% BALANCED"; MAX_CPU=80; REFRESH=60; ANIM=0.5
-elif [ "$MEM_GB" -le 6 ]; then
-  TIER=2; TIER_NAME="MID"; BOOST_POWER="75% PERFORMANCE"; MAX_CPU=90; REFRESH=90; ANIM=0.3
-elif [ "$MEM_GB" -le 8 ]; then
-  TIER=3; TIER_NAME="HIGH"; BOOST_POWER="100% TURBO"; MAX_CPU=100; REFRESH=120; ANIM=0.0
-else
-  TIER=4; TIER_NAME="EXTREME"; BOOST_POWER="120% EXTREME OC"; MAX_CPU=100; REFRESH=144; ANIM=0.0
+if [ -f "$PID_FILE" ]; then
+  OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    echo -e "${RED}[!] Instance already running (PID $OLD_PID)${RST}"
+    exit 1
+  fi
 fi
+echo "$$" > "$PID_FILE"
+rm -rf "$LOCK_DIR"/*.lock 2>/dev/null
 
-if [ "$WORK_MODE" = "MEDIUM" ]; then
-  [ "$MAX_CPU" -gt 85 ] && MAX_CPU=85
-  ANIM=0.3
-fi
+[ ! -f "$GAMES_FILE" ] && printf "# Daftar package game (1 per baris)\n" > "$GAMES_FILE"
+[ ! -f "$BG_FILE" ] && printf "# Daftar package background aman dibatasi (1 per baris)\n" > "$BG_FILE"
 
-ROOTED=0
-su -c "id" >/dev/null 2>&1 && ROOTED=1
+MODULES="package_verifier private_dns block_ads ping_probe wifi_policy display_boost thermal_guard bg_limit ram_trim cache_clean game_compile map_preload sensor_info audio_info"
+
+for mod in $MODULES; do
+  echo "idle" > "$CACHE_DIR/$mod.status"
+done
 
 log_msg() {
-  echo "[$(date +%T)] [$WORK_MODE] $1" >> "$LOG_FILE" 2>/dev/null
+  echo "[$(date +%T)] [$WORK_MODE] $1" >> "$LOG_FILE"
 }
 
-set_prop() {
-  settings put "$1" "$2" "$3" >/dev/null 2>&1
-  sleep 0.04
+ROOTED=0
+if command -v timeout >/dev/null 2>&1; then
+  timeout 3 su -c "id" >/dev/null 2>&1 && ROOTED=1
+else
+  su -c "id" >/dev/null 2>&1 && ROOTED=1
+fi
+
+AUTH_MODE="direct"
+if [ "$ROOTED" -eq 1 ]; then
+  AUTH_MODE="root"
+elif command -v rish >/dev/null 2>&1; then
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 3 rish -c "id" >/dev/null 2>&1 && AUTH_MODE="rish"
+  else
+    rish -c "id" >/dev/null 2>&1 && AUTH_MODE="rish"
+  fi
+fi
+
+run_priv() {
+  case "$AUTH_MODE" in
+    root) su -c "$*" ;;
+    rish) rish -c "$*" ;;
+    *) "$@" ;;
+  esac
 }
 
-acquire_wall_lock() {
-  WALL_NAME="$1"
+acquire_lock() {
+  NAME="$1"
   WAIT=0
-  while ! mkdir "$LOCK_DIR/${WALL_NAME}.lock" 2>/dev/null; do
+  while ! mkdir "$LOCK_DIR/${NAME}.lock" 2>/dev/null; do
     WAIT=$((WAIT + 1))
-    [ "$WAIT" -gt 30 ] && return 1
+    [ "$WAIT" -gt 100 ] && return 1
     sleep 0.05
   done
   return 0
 }
 
-release_wall_lock() {
+release_lock() {
   rmdir "$LOCK_DIR/${1}.lock" 2>/dev/null
 }
 
-is_mod_allowed_in_mode() {
-  MOD_NAME="$1"
-  if [ "$WORK_MODE" = "MEDIUM" ]; then
-    case "$MOD_NAME" in
-      game_loader|map_gen|bg_killer) return 1 ;;
-      *) return 0 ;;
+norm_num() {
+  VAL="$1"
+  case "$VAL" in
+    ''|null|NULL) echo "null"; return ;;
+  esac
+  awk -v v="$VAL" 'BEGIN {
+    if (v ~ /^-?[0-9]+(\.[0-9]+)?$/) {
+      n = v + 0;
+      if (n == int(n)) printf "%d\n", n;
+      else printf "%g\n", n;
+    } else {
+      print v;
+    }
+  }'
+}
+
+backup_setting() {
+  NS="$1"
+  KEY="$2"
+  FILE="$BACKUP_DIR/${NS}_${KEY}.val"
+  [ -f "$FILE" ] && return 0
+  VAL=$(run_priv settings get "$NS" "$KEY" 2>/dev/null)
+  [ -z "$VAL" ] && VAL="null"
+  printf '%s\n' "$VAL" > "$FILE"
+}
+
+apply_setting_verified() {
+  NS="$1"
+  KEY="$2"
+  VAL="$3"
+  backup_setting "$NS" "$KEY"
+  ERR=$(run_priv settings put "$NS" "$KEY" "$VAL" 2>&1)
+  RC=$?
+  if [ "$RC" -ne 0 ]; then
+    log_msg "set failed $NS/$KEY: $ERR"
+    return 1
+  fi
+  CUR=$(run_priv settings get "$NS" "$KEY" 2>/dev/null)
+  N_EXP=$(norm_num "$VAL")
+  N_CUR=$(norm_num "$CUR")
+  if [ "$N_CUR" != "$N_EXP" ]; then
+    log_msg "verify mismatch $NS/$KEY expected=$VAL($N_EXP) got=$CUR($N_CUR)"
+    return 1
+  fi
+  return 0
+}
+
+restore_settings() {
+  [ -d "$BACKUP_DIR" ] || return 0
+  for f in "$BACKUP_DIR"/*.val; do
+    [ -e "$f" ] || continue
+    BASE=$(basename "$f" .val)
+    case "$BASE" in
+      tcp_cc|wifi_scan_always) continue ;;
+    esac
+    NS="${BASE%%_*}"
+    KEY="${BASE#*_}"
+    ORIG=$(cat "$f" 2>/dev/null)
+    if [ -z "$ORIG" ] || [ "$ORIG" = "null" ]; then
+      run_priv settings delete "$NS" "$KEY" >/dev/null 2>&1
+    else
+      run_priv settings put "$NS" "$KEY" "$ORIG" >/dev/null 2>&1
+    fi
+  done
+}
+
+restore_wifi_scan() {
+  if [ -f "$BACKUP_DIR/wifi_scan_always.val" ]; then
+    ORIG=$(cat "$BACKUP_DIR/wifi_scan_always.val" 2>/dev/null)
+    [ -n "$ORIG" ] && run_priv cmd wifi set-scan-always-available "$ORIG" >/dev/null 2>&1
+  fi
+}
+
+restore_tcp_cc() {
+  if [ "$ROOTED" -eq 1 ] && [ -f "$BACKUP_DIR/tcp_cc.val" ]; then
+    ORIG=$(cat "$BACKUP_DIR/tcp_cc.val" 2>/dev/null)
+    [ -n "$ORIG" ] && su -c "sysctl -w net.ipv4.tcp_congestion_control=$ORIG" >/dev/null 2>&1
+  fi
+}
+
+restore_governor() {
+  if [ "$ROOTED" -eq 1 ] && [ -f "$BACKUP_DIR/cpu_governors.txt" ]; then
+    while IFS=':' read -r GOV_FILE GOV_VAL; do
+      [ -n "$GOV_FILE" ] && [ -n "$GOV_VAL" ] && su -c "[ -w '$GOV_FILE' ] && echo '$GOV_VAL' > '$GOV_FILE'" >/dev/null 2>&1
+    done < "$BACKUP_DIR/cpu_governors.txt"
+  fi
+}
+
+restore_bg_targets() {
+  [ -f "$BACKUP_DIR/bg_applied.txt" ] || return 0
+  while IFS= read -r pkg; do
+    [ -z "$pkg" ] && continue
+    run_priv cmd appops set "$pkg" RUN_IN_BACKGROUND allow >/dev/null 2>&1
+    run_priv am set-standby-bucket "$pkg" active >/dev/null 2>&1
+  done < "$BACKUP_DIR/bg_applied.txt"
+}
+
+cleanup_all() {
+  for pid in $(jobs -p 2>/dev/null); do
+    kill "$pid" 2>/dev/null
+  done
+  sleep 0.2
+  for pid in $(jobs -p 2>/dev/null); do
+    kill -9 "$pid" 2>/dev/null
+  done
+  restore_settings
+  restore_wifi_scan
+  restore_tcp_cc
+  restore_governor
+  restore_bg_targets
+  if command -v termux-wake-unlock >/dev/null 2>&1; then
+    termux-wake-unlock >/dev/null 2>&1
+  fi
+  rm -rf "$BACKUP_DIR" "$LOCK_DIR"/*.lock "$PID_FILE" 2>/dev/null
+}
+
+trap 'cleanup_all; exit 0' INT TERM
+
+BRAND=$(getprop ro.product.brand 2>/dev/null)
+MODEL=$(getprop ro.product.model 2>/dev/null)
+[ -z "$BRAND" ] && BRAND="Generic"
+[ -z "$MODEL" ] && MODEL="Device"
+
+detect_max_refresh() {
+  if [ -n "${MAX_REFRESH:-}" ]; then
+    case "$MAX_REFRESH" in
+      ''|*[!0-9]*|0) ;;
+      *)
+        if [ "$WORK_MODE" = "MEDIUM" ] && [ "$MAX_REFRESH" -gt 90 ]; then
+          echo 90
+        else
+          echo "$MAX_REFRESH"
+        fi
+        return
+        ;;
     esac
   fi
-  return 0
-}
-
-proxy_remote_steer() {
-  MOD_ID="$1"
-  PTR=$(cat "$PROXY_DIR/slot_ptr.txt" 2>/dev/null)
-  case "$PTR" in
-    1) SLOT_INDEX=1; NEXT_PTR=2 ;;
-    2) SLOT_INDEX=2; NEXT_PTR=3 ;;
-    *) SLOT_INDEX=3; NEXT_PTR=1 ;;
+  MAX_HZ=$(run_priv dumpsys display 2>/dev/null | grep -oE 'fps=[0-9]+' | cut -d= -f2 | sort -nr | head -n1)
+  case "$MAX_HZ" in
+    ''|*[!0-9]*|0) MAX_HZ=60 ;;
   esac
-  echo "$NEXT_PTR" > "$PROXY_DIR/slot_ptr.txt"
-  echo "RED -> SLOT-${SLOT_INDEX}" > "$PROXY_DIR/signal.txt"
-  echo "$MOD_ID" > "$PROXY_DIR/slot_${SLOT_INDEX}.busy"
-  sleep 0.35
-  echo "GREEN -> SLOT-${SLOT_INDEX}" > "$PROXY_DIR/signal.txt"
-  printf "%s | %s | SLOT-%s | %s\n" "$(date +%T)" "$MOD_ID" "$SLOT_INDEX" "$WORK_MODE" >> "$PROXY_DIR/remote_proxy.log"
-  rm -f "$PROXY_DIR/slot_${SLOT_INDEX}.busy"
-  return 0
+  if [ "$WORK_MODE" = "MEDIUM" ] && [ "$MAX_HZ" -gt 90 ]; then
+    MAX_HZ=90
+  fi
+  echo "$MAX_HZ"
 }
 
-restore_defaults() {
-  for pid in $(jobs -p 2>/dev/null); do
-    kill -9 "$pid" >/dev/null 2>&1
+TARGET_HZ=$(detect_max_refresh)
+if [ "$WORK_MODE" = "MEDIUM" ]; then
+  ANIM_SCALE="0.5"
+else
+  ANIM_SCALE="0"
+fi
+
+read_mem_available_mb() {
+  awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null
+}
+
+read_temp_info() {
+  TEMP_VAL="unknown"
+  TEMP_SRC="none"
+  for z in /sys/class/thermal/thermal_zone*; do
+    [ -d "$z" ] || continue
+    TYPE_VAL=$(cat "$z/type" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    RAW_T=$(cat "$z/temp" 2>/dev/null)
+    case "$RAW_T" in
+      ''|*[!0-9-]*) continue ;;
+    esac
+    if [ "$RAW_T" -gt 1000 ] && [ "$RAW_T" -lt 130000 ]; then
+      RAW_T=$((RAW_T / 1000))
+    fi
+    if [ "$RAW_T" -lt 5 ] || [ "$RAW_T" -gt 125 ]; then
+      continue
+    fi
+    if echo "$TYPE_VAL" | grep -qE "cpu|soc|apuss|tsens"; then
+      TEMP_VAL="$RAW_T"
+      TEMP_SRC="cpu"
+      break
+    fi
   done
-  set_prop global private_dns_mode opportunistic
-  set_prop global private_dns_specifier ""
-  set_prop system pointer_speed 3
-  set_prop secure long_press_timeout 400
-  set_prop system min_refresh_rate 60
-  set_prop system peak_refresh_rate 60
-  set_prop global window_animation_scale 1
-  set_prop global transition_animation_scale 1
-  set_prop global animator_duration_scale 1
-  set_prop system gesture_exclusion_limit 200
-  set_prop global block_untrusted_touches 1
-  set_prop global wifi_suspend_optimizations_enabled 1
-  set_prop global wifi_scan_throttle_enabled 1
-  set_prop global wifi_power_save 1
-  set_prop global wifi_wakeup_enabled 1
-  set_prop global network_avoid_bad_wifi 1
-  set_prop global captive_portal_detection_enabled 1
-  termux-wake-unlock 2>/dev/null
-  termux-notification-remove tool_up 2>/dev/null
-  rm -rf "$CACHE_DIR"
+  if [ "$TEMP_VAL" = "unknown" ] && [ -r /sys/class/power_supply/battery/temp ]; then
+    BAT_RAW=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
+    case "$BAT_RAW" in
+      ''|*[!0-9-]*) ;;
+      *)
+        if [ "$BAT_RAW" -ge 100 ] && [ "$BAT_RAW" -le 900 ]; then
+          BAT_C=$((BAT_RAW / 10))
+          if [ "$BAT_C" -ge 5 ] && [ "$BAT_C" -le 80 ]; then
+            TEMP_VAL="$BAT_C"
+            TEMP_SRC="bat"
+          fi
+        fi
+        ;;
+    esac
+  fi
+  echo "${TEMP_VAL}:${TEMP_SRC}"
 }
 
-trap 'restore_defaults; exit 0' INT TERM
-
-check_abort() {
-  if read -t 0.1 -n 1 2>/dev/null; then
-    clear
-    echo -e "${RED}[!] ENTER - STOP ALL${RST}"
-    restore_defaults
-    echo -e "${GRN}✔ STOP Secured${RST}"
-    exit 0
+read_ping_avg() {
+  SUM=0
+  CNT=0
+  for _ in 1 2 3; do
+    OUT=$(ping -c 1 -W 1 "$PING_TARGET" 2>/dev/null)
+    MS=$(echo "$OUT" | grep -oE 'time[=<][0-9.]+' | grep -oE '[0-9.]+' | head -n1 | cut -d. -f1)
+    if [ -n "$MS" ]; then
+      SUM=$((SUM + MS))
+      CNT=$((CNT + 1))
+    fi
+  done
+  if [ "$CNT" -eq 0 ]; then
+    echo "--"
+  else
+    echo "$((SUM / CNT))"
   fi
 }
 
-read_temp() {
-  MAX_T=0
-  for f in /sys/class/thermal/thermal_zone*/temp; do
-    [ -f "$f" ] || continue
-    T=$(cat "$f" 2>/dev/null)
-    [ -z "$T" ] && continue
-    [ "$T" -gt 1000 ] && T=$((T / 1000))
-    [ "$T" -gt "$MAX_T" ] && MAX_T=$T
-  done
-  [ "$MAX_T" -eq 0 ] && MAX_T=38
-  echo "$MAX_T"
-}
-
-read_ram_free() {
-  FREE_MB=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}')
-  [ -z "$FREE_MB" ] && FREE_MB=$(free -m 2>/dev/null | awk '/^Mem:/{print $4}')
-  [ -z "$FREE_MB" ] && FREE_MB=0
-  echo "$FREE_MB"
+read_wifi_info() {
+  if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+    JSON=$(termux-wifi-connectioninfo 2>/dev/null)
+    SPEED=$(echo "$JSON" | grep -oE '"link_speed_mbps":[[:space:]]*[0-9]+' | grep -oE '[0-9]+')
+    RSSI=$(echo "$JSON" | grep -oE '"rssi":[[:space:]]*-[0-9]+' | grep -oE -- '-[0-9]+')
+    if [ -n "$SPEED" ] || [ -n "$RSSI" ]; then
+      echo "${SPEED:-?}Mbps ${RSSI:-?}dBm"
+      return
+    fi
+  fi
+  if [ "$AUTH_MODE" != "direct" ]; then
+    INFO=$(run_priv dumpsys wifi 2>/dev/null | grep -m1 "mWifiInfo")
+    if [ -n "$INFO" ]; then
+      SPEED=$(echo "$INFO" | grep -oE 'link speed[[:space:]]*[0-9]+' | grep -oE '[0-9]+')
+      RSSI=$(echo "$INFO" | grep -oE 'RSSI:[[:space:]]*-[0-9]+' | grep -oE -- '-[0-9]+')
+      [ -n "$SPEED" ] || [ -n "$RSSI" ] && { echo "${SPEED:-?}Mbps ${RSSI:-?}dBm"; return; }
+    fi
+  fi
+  echo "unavailable"
 }
 
 detect_net_type() {
-  if ip route 2>/dev/null | grep -qE "wlan|wifi"; then
-    echo "WIFI"
-  elif ip route 2>/dev/null | grep -qE "rmnet|ccmni|ppp|mobile"; then
-    echo "CELL"
-  else
-    echo "NONE"
+  DEV=$(ip route get 1.1.1.1 2>/dev/null | awk '/dev /{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' | head -n1)
+  if [ -n "$DEV" ]; then
+    case "$DEV" in
+      wlan*|wifi*) echo "WIFI"; return ;;
+      rmnet*|ccmni*|ppp*|cellular*) echo "CELL"; return ;;
+      *) echo "$DEV"; return ;;
+    esac
   fi
+  if [ "$AUTH_MODE" != "direct" ]; then
+    CONN=$(run_priv dumpsys connectivity 2>/dev/null | grep -oE 'Type: (WIFI|MOBILE)' | head -n1)
+    case "$CONN" in
+      *WIFI*) echo "WIFI"; return ;;
+      *MOBILE*) echo "CELL"; return ;;
+    esac
+  fi
+  echo "UNKNOWN"
 }
 
-read_ping() {
-  OUT=$(ping -c 1 -W 1 1.1.1.1 2>/dev/null)
-  P=$(echo "$OUT" | grep -oE 'time=[0-9.]+' | grep -oE '[0-9.]+' | cut -d. -f1)
-  if [ -z "$P" ]; then
-    OUT=$(ping -c 1 -W 1 8.8.8.8 2>/dev/null)
-    P=$(echo "$OUT" | grep -oE 'time[=<][0-9.]+' | grep -oE '[0-9.]+' | head -1 | cut -d. -f1)
+check_vpn_active() {
+  if ip addr show 2>/dev/null | grep -qE "tun[0-9]+|wg[0-9]+"; then
+    echo "TUN_ACTIVE"
+    return
   fi
-  [ -z "$P" ] && P=0
-  echo "$P" > "$CACHE_DIR/ping.txt" 2>/dev/null
-  echo "$P"
+  if [ "$AUTH_MODE" != "direct" ]; then
+    VPN_STATE=$(run_priv dumpsys connectivity 2>/dev/null | grep -i "VPN" | head -n1)
+    if [ -n "$VPN_STATE" ]; then
+      echo "VPN_PRESENT"
+      return
+    fi
+  fi
+  echo "NONE"
 }
 
-read_wifi() {
-  INFO=$(dumpsys wifi 2>/dev/null | grep -m 1 "mWifiInfo" | head -1)
-  SPEED=$(echo "$INFO" | grep -oE 'link speed [0-9]*' | grep -oE '[0-9]*')
-  RSSI=$(echo "$INFO" | grep -oE 'RSSI: -[0-9]*' | grep -oE -- '-[0-9]*' | head -1)
-  if [ -z "$SPEED" ] && command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
-    J=$(termux-wifi-connectioninfo 2>/dev/null)
-    SPEED=$(echo "$J" | grep -oE '"link_speed_mbps":[0-9]*' | grep -oE '[0-9]*')
-    RSSI=$(echo "$J" | grep -oE '"rssi":-[0-9]*' | grep -oE -- '-[0-9]*')
+bootstrap_once() {
+  if command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock >/dev/null 2>&1
   fi
-  [ -z "$SPEED" ] && SPEED="--"
-  [ -z "$RSSI" ] && RSSI="--"
-  echo "${SPEED}Mbps ${RSSI}dBm"
+  VPN_ST=$(check_vpn_active)
+  log_msg "bootstrap auth=$AUTH_MODE vpn=$VPN_ST hz=$TARGET_HZ"
 }
 
-calc_fps() {
-  T=$1
-  if [ "$WORK_MODE" = "MEDIUM" ]; then
-    MAX_FPS=60
-  elif [ "$TIER" -eq 1 ]; then
-    MAX_FPS=60
-  elif [ "$TIER" -eq 2 ]; then
-    MAX_FPS=90
-  else
-    MAX_FPS=120
-  fi
-  if [ "$T" -lt 41 ]; then echo "$MAX_FPS"
-  elif [ "$T" -lt 46 ]; then echo "$((MAX_FPS - 2))"
-  else echo "$((MAX_FPS - 8))"; fi
+set_status() {
+  echo "$2" > "$CACHE_DIR/$1.status"
 }
 
-has_cooler() {
-  ls /sys/class/thermal/cooling_device* >/dev/null 2>&1 && return 0
-  ls /sys/class/thermal/thermal_zone* >/dev/null 2>&1 && return 0
+mod_package_verifier() {
+  acquire_lock "sec" || return 1
+  apply_setting_verified global package_verifier_enable 1
+  rc1=$?
+  apply_setting_verified global verifier_verify_adb_installs 1
+  rc2=$?
+  release_lock "sec"
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && return 0
   return 1
 }
 
-get_term_width() {
-  W=$(tput cols 2>/dev/null)
-  [ -z "$W" ] && W=$(stty size 2>/dev/null | awk '{print $2}')
-  [ -z "$W" ] && W=50
-  [ "$W" -lt 46 ] && W=46
-  [ "$W" -gt 92 ] && W=92
-  echo "$W"
-}
-
-if ! has_cooler; then
-  echo "unsupported" > "$CACHE_DIR/cooler.status" 2>/dev/null
-  echo "NOT SUPPORTED" > "$CACHE_DIR/cooler_info.txt" 2>/dev/null
-fi
-
-mod_local_vpn() {
-  acquire_wall_lock "net_wall" || return 1
-  proxy_remote_steer "local_vpn"
-  set_prop global private_dns_mode hostname
-  set_prop global private_dns_specifier dns.adguard.com
-  log_msg "local_vpn routed via remote proxy"
-  release_wall_lock "net_wall"
+mod_private_dns() {
+  acquire_lock "net" || return 1
+  apply_setting_verified global private_dns_specifier dns.adguard.com
+  rc1=$?
+  apply_setting_verified global private_dns_mode hostname
+  rc2=$?
+  release_lock "net"
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && return 0
+  return 1
 }
 
 mod_block_ads() {
-  acquire_wall_lock "net_wall" || return 1
-  proxy_remote_steer "block_ads"
-  set_prop global ad_services_enabled 0
-  set_prop secure limit_ad_tracking 1
-  set_prop global analytics_enabled 0
-  log_msg "block_ads routed via remote proxy"
-  release_wall_lock "net_wall"
-}
-
-mod_ping_boost() {
-  acquire_wall_lock "net_wall" || return 1
-  proxy_remote_steer "ping_boost"
-  set_prop global captive_portal_detection_enabled 0
-  set_prop global captive_portal_mode 0
-  set_prop global network_avoid_bad_wifi 0
-  if [ "$ROOTED" -eq 1 ]; then
-    su -c "sysctl -w net.ipv4.tcp_congestion_control=bbr" >/dev/null 2>&1
-    su -c "sysctl -w net.core.rmem_max=16777216" >/dev/null 2>&1
-    su -c "sysctl -w net.core.wmem_max=16777216" >/dev/null 2>&1
+  acquire_lock "net" || return 1
+  DNS_MODE=$(run_priv settings get global private_dns_mode 2>/dev/null)
+  DNS_SPEC=$(run_priv settings get global private_dns_specifier 2>/dev/null)
+  release_lock "net"
+  if [ "$DNS_MODE" = "hostname" ] && [ "$DNS_SPEC" = "dns.adguard.com" ]; then
+    return 0
   fi
-  log_msg "ping_boost routed via remote proxy"
-  release_wall_lock "net_wall"
+  return 1
 }
 
-mod_dns_boost() {
-  acquire_wall_lock "net_wall" || return 1
-  proxy_remote_steer "dns_boost"
-  ndc resolver clearnetdns default >/dev/null 2>&1
-  log_msg "dns_boost routed via remote proxy"
-  release_wall_lock "net_wall"
+mod_ping_probe() {
+  acquire_lock "net" || return 1
+  if [ "$ROOTED" -eq 1 ] && [ ! -f "$BACKUP_DIR/tcp_cc.val" ]; then
+    AVAIL=$(su -c "sysctl -n net.ipv4.tcp_available_congestion_control" 2>/dev/null)
+    if echo "$AVAIL" | grep -q "bbr"; then
+      CUR_CC=$(su -c "sysctl -n net.ipv4.tcp_congestion_control" 2>/dev/null)
+      printf '%s\n' "$CUR_CC" > "$BACKUP_DIR/tcp_cc.val"
+      su -c "sysctl -w net.ipv4.tcp_congestion_control=bbr" >/dev/null 2>&1
+    fi
+  fi
+  P=$(read_ping_avg)
+  echo "$P" > "$CACHE_DIR/ping.txt"
+  release_lock "net"
+  [ "$P" != "--" ] && return 0
+  return 1
 }
 
-mod_wifi_boost() {
-  CUR_TEMP=$1
-  acquire_wall_lock "net_wall" || return 1
-  proxy_remote_steer "wifi_boost"
-  if [ "$CUR_TEMP" -ge 45 ]; then
-    set_prop global wifi_suspend_optimizations_enabled 1
-    set_prop global wifi_scan_throttle_enabled 1
-    set_prop global wifi_power_save 1
-    echo "COOL ${CUR_TEMP}C" > "$CACHE_DIR/wifi_mode.txt"
+mod_wifi_policy() {
+  acquire_lock "net" || return 1
+  T_INFO=$(read_temp_info)
+  T_VAL="${T_INFO%%:*}"
+  T_SRC="${T_INFO#*:}"
+  rc=0
+  if [ ! -f "$BACKUP_DIR/wifi_scan_always.val" ]; then
+    SCAN_CUR=$(run_priv cmd wifi status 2>/dev/null | grep -oE 'scan always available: (enabled|disabled)' | awk '{print $NF}')
+    [ -n "$SCAN_CUR" ] && printf '%s\n' "$SCAN_CUR" > "$BACKUP_DIR/wifi_scan_always.val"
+  fi
+  if [ "$WORK_MODE" = "MEDIUM" ]; then
+    apply_setting_verified global wifi_power_save 1 || rc=1
+    echo "POWER_SAVE" > "$CACHE_DIR/wifi_policy.txt"
   else
-    set_prop global wifi_suspend_optimizations_enabled 0
-    set_prop global wifi_scan_throttle_enabled 0
-    set_prop global wifi_power_save 0
-    echo "TURBO" > "$CACHE_DIR/wifi_mode.txt"
+    if [ "$T_VAL" != "unknown" ] && { [ "$T_SRC" = "cpu" ] && [ "$T_VAL" -lt 55 ] || [ "$T_SRC" = "bat" ] && [ "$T_VAL" -lt 38 ]; }; then
+      apply_setting_verified global wifi_power_save 0 || rc=1
+      echo "TURBO_SESSION" > "$CACHE_DIR/wifi_policy.txt"
+    else
+      apply_setting_verified global wifi_power_save 1 || rc=1
+      echo "THERMAL_SAFE" > "$CACHE_DIR/wifi_policy.txt"
+    fi
   fi
-  set_prop global wifi_wakeup_enabled 0
-  set_prop global wifi_networks_available_notification_on 0
-  set_prop global wifi_scan_always_enabled 0
-  cmd wifi set-scan-always-available 0 >/dev/null 2>&1
-  release_wall_lock "net_wall"
+  run_priv cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || rc=1
+  release_lock "net"
+  return "$rc"
+}
+
+mod_display_boost() {
+  acquire_lock "disp" || return 1
+  apply_setting_verified system peak_refresh_rate "$TARGET_HZ"
+  rc1=$?
+  apply_setting_verified global window_animation_scale "$ANIM_SCALE"
+  rc2=$?
+  apply_setting_verified global transition_animation_scale "$ANIM_SCALE"
+  rc3=$?
+  apply_setting_verified global animator_duration_scale "$ANIM_SCALE"
+  rc4=$?
+  if [ "$ROOTED" -eq 1 ] && [ "$WORK_MODE" = "MAX" ]; then
+    if [ ! -f "$BACKUP_DIR/cpu_governors.txt" ]; then
+      : > "$BACKUP_DIR/cpu_governors.txt"
+      for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        VAL=$(su -c "[ -r '$g' ] && cat '$g'" 2>/dev/null)
+        [ -n "$VAL" ] && printf '%s:%s\n' "$g" "$VAL" >> "$BACKUP_DIR/cpu_governors.txt"
+      done
+    fi
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+      su -c "[ -w '$g' ] && echo performance > '$g'" >/dev/null 2>&1
+    done
+  fi
+  release_lock "disp"
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$rc3" -eq 0 ] && [ "$rc4" -eq 0 ] && return 0
+  return 1
+}
+
+THERMAL_CAPPED=0
+mod_thermal_guard() {
+  acquire_lock "disp" || return 1
+  T_INFO=$(read_temp_info)
+  T_VAL="${T_INFO%%:*}"
+  T_SRC="${T_INFO#*:}"
+  if [ "$T_VAL" = "unknown" ]; then
+    echo "unknown" > "$CACHE_DIR/thermal.txt"
+    release_lock "disp"
+    return 2
+  fi
+  if [ "$T_SRC" = "bat" ]; then
+    HI_LIM=42
+    LO_LIM=38
+  else
+    HI_LIM=68
+    LO_LIM=60
+  fi
+  rc=0
+  if [ "$T_VAL" -ge "$HI_LIM" ] && [ "$THERMAL_CAPPED" -eq 0 ]; then
+    if apply_setting_verified system peak_refresh_rate 60; then
+      THERMAL_CAPPED=1
+      echo "CAP_60HZ (${T_VAL}C/${T_SRC})" > "$CACHE_DIR/thermal.txt"
+    else
+      rc=1
+    fi
+  elif [ "$T_VAL" -le "$LO_LIM" ] && [ "$THERMAL_CAPPED" -eq 1 ]; then
+    if apply_setting_verified system peak_refresh_rate "$TARGET_HZ"; then
+      THERMAL_CAPPED=0
+      echo "RESTORE_${TARGET_HZ}HZ (${T_VAL}C/${T_SRC})" > "$CACHE_DIR/thermal.txt"
+    else
+      rc=1
+    fi
+  else
+    echo "OK_${T_VAL}C/${T_SRC}" > "$CACHE_DIR/thermal.txt"
+  fi
+  release_lock "disp"
+  return "$rc"
+}
+
+mod_bg_limit() {
+  if [ "$WORK_MODE" = "MEDIUM" ]; then
+    return 2
+  fi
+  [ -s "$BG_FILE" ] || return 2
+  acquire_lock "perf" || return 1
+  : > "$BACKUP_DIR/bg_applied.txt"
+  rc=0
+  while IFS= read -r pkg || [ -n "$pkg" ]; do
+    pkg=$(echo "$pkg" | sed 's/#.*//; s/[[:space:]]//g')
+    [ -z "$pkg" ] && continue
+    case "$pkg" in
+      *termux*|*keyboard*|*gboard*|*launcher*|*whatsapp*|*telegram*|*vpn*|*wireguard*|*rethink*) continue ;;
+    esac
+    if run_priv cmd appops set "$pkg" RUN_IN_BACKGROUND ignore >/dev/null 2>&1; then
+      run_priv am set-standby-bucket "$pkg" rare >/dev/null 2>&1
+      printf '%s\n' "$pkg" >> "$BACKUP_DIR/bg_applied.txt"
+    else
+      rc=1
+    fi
+  done < "$BG_FILE"
+  release_lock "perf"
+  return "$rc"
+}
+
+mod_ram_trim() {
+  acquire_lock "perf" || return 1
+  run_priv pm trim-caches 1024M >/dev/null 2>&1
+  rc=$?
+  release_lock "perf"
+  return "$rc"
 }
 
 mod_cache_clean() {
-  acquire_wall_lock "storage_wall" || return 1
-  pm trim-caches 2048M >/dev/null 2>&1
-  for p in /sdcard/Android/data/*/cache /sdcard/DCIM/.thumbnails /sdcard/.cache; do
-    [ -d "$p" ] && rm -rf "$p"/* 2>/dev/null
-  done
-  if [ "$WORK_MODE" = "MAX" ]; then
-    cmd package bg-dexopt-job >/dev/null 2>&1
+  return 2
+}
+
+mod_game_compile() {
+  if [ "$WORK_MODE" = "MEDIUM" ]; then
+    return 2
   fi
-  release_wall_lock "storage_wall"
-}
-
-mod_anti_lag() {
-  acquire_wall_lock "perf_wall" || return 1
-  pm trim-caches 1024M >/dev/null 2>&1
-  set_prop global cached_apps_freezer enabled
-  set_prop global activity_starts_logging_enabled 0
-  set_prop global app_auto_restriction_enabled 1
-  set_prop global system_cap 0
-  set_prop system multicore_packet_scheduler 1
-  release_wall_lock "perf_wall"
-}
-
-mod_anti_malware() {
-  acquire_wall_lock "sec_wall" || return 1
-  set_prop global package_verifier_enable 1
-  set_prop global verifier_verify_adb_installs 1
-  release_wall_lock "sec_wall"
-}
-
-mod_bg_killer() {
-  acquire_wall_lock "perf_wall" || return 1
-  set_prop global activity_starts_logging_enabled 0
-  set_prop global background_freezer_enabled 1
-  set_prop global cached_apps_freezer enabled
-  for pkg in $(pm list packages -3 2>/dev/null | cut -d: -f2 | grep -vE "termux|keyboard|launcher|gboard|inputmethod|whatsapp|telegram" | head -20); do
-    if echo "$pkg" | grep -qiE "roblox|freefire|ff|mobile|legend|mlbb|pubg|genshin|codm|minecraft"; then
+  [ -s "$GAMES_FILE" ] || return 2
+  acquire_lock "stor" || return 1
+  rc=0
+  while IFS= read -r pkg || [ -n "$pkg" ]; do
+    pkg=$(echo "$pkg" | sed 's/#.*//; s/[[:space:]]//g')
+    [ -z "$pkg" ] && continue
+    VER=$(run_priv dumpsys package "$pkg" 2>/dev/null | grep -m1 "versionCode=" | sed -E 's/.*versionCode=([0-9]+).*/\1/')
+    [ -z "$VER" ] && { rc=1; continue; }
+    MARK="$MARKER_DIR/${pkg}.ver"
+    if [ -f "$MARK" ] && [ "$(cat "$MARK")" = "$VER" ]; then
       continue
     fi
-    cmd appops set "$pkg" RUN_IN_BACKGROUND ignore >/dev/null 2>&1
-    cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1
-    am force-stop "$pkg" >/dev/null 2>&1
-    sleep 0.04
-  done
-  release_wall_lock "perf_wall"
+    if run_priv cmd package compile -m speed-profile -f "$pkg" >/dev/null 2>&1; then
+      printf '%s\n' "$VER" > "$MARK"
+    else
+      rc=1
+    fi
+  done < "$GAMES_FILE"
+  release_lock "stor"
+  return "$rc"
 }
 
-mod_ram_boost() {
-  acquire_wall_lock "perf_wall" || return 1
-  if [ "$ROOTED" -eq 1 ] && [ "$WORK_MODE" = "MAX" ]; then
-    su -c "echo 1 > /proc/sys/vm/drop_caches" >/dev/null 2>&1
-  fi
-  pm trim-caches 1024M >/dev/null 2>&1
-  release_wall_lock "perf_wall"
+mod_map_preload() { return 3; }
+mod_sensor_info() { return 3; }
+mod_audio_info() { return 3; }
+
+icon_for() {
+  ST=$(cat "$CACHE_DIR/$1.status" 2>/dev/null)
+  case "$ST" in
+    done) printf "${GRN}[OK]${RST}" ;;
+    updating) printf "${YLW}[..]${RST}" ;;
+    skipped) printf "${WHT}[--]${RST}" ;;
+    unsupported) printf "${CYN}[NA]${RST}" ;;
+    failed) printf "${RED}[ER]${RST}" ;;
+    *) printf "${WHT}[  ]${RST}" ;;
+  esac
 }
 
-mod_thermal() {
-  TEMP=$1
-  acquire_wall_lock "display_wall" || return 1
-  if [ "$TEMP" -ge 47 ]; then
-    set_prop system min_refresh_rate 60
-    set_prop system peak_refresh_rate 60
-    echo "HOT-60HZ ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  elif [ "$TEMP" -ge 43 ]; then
-    echo "WARM ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  else
-    echo "COOL ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  fi
-  release_wall_lock "display_wall"
-}
+CACHED_NET="UNKNOWN"
+CACHED_VPN="NONE"
+CACHED_WIFI="unavailable"
 
-mod_sensor_boost() {
-  acquire_wall_lock "perf_wall" || return 1
-  set_prop global sensor_privacy_enabled 0 >/dev/null 2>&1
-  release_wall_lock "perf_wall"
-}
-
-mod_audio_boost() {
-  acquire_wall_lock "perf_wall" || return 1
-  set_prop global low_latency_audio 1 >/dev/null 2>&1
-  release_wall_lock "perf_wall"
-}
-
-mod_cpu_gpu() {
-  acquire_wall_lock "display_wall" || return 1
-  set_prop system pointer_speed 7
-  set_prop global sem_enhanced_cpu_responsiveness 1
-  set_prop system peak_refresh_rate "$REFRESH"
-  set_prop system min_refresh_rate "$REFRESH"
-  set_prop global window_animation_scale "$ANIM"
-  set_prop global transition_animation_scale "$ANIM"
-  set_prop global animator_duration_scale "$ANIM"
-  [ "$WORK_MODE" = "MAX" ] && renice -n -10 $$ >/dev/null 2>&1
-  release_wall_lock "display_wall"
-}
-
-mod_game_loader() {
-  acquire_wall_lock "storage_wall" || return 1
-  for pkg in $(pm list packages -3 2>/dev/null | cut -d: -f2 | grep -iE "roblox|freefire|ff|mobile|legend|mlbb|pubg|genshin|codm|minecraft" | head -6); do
-    cmd package compile -m speed-profile -f "$pkg" >/dev/null 2>&1
-    sleep 0.08
-  done
-  release_wall_lock "storage_wall"
-}
-
-mod_map_gen() {
-  acquire_wall_lock "perf_wall" || return 1
-  set_prop system large_heap 1
-  release_wall_lock "perf_wall"
-}
-
-mod_cooler() {
-  TEMP=$1
-  acquire_wall_lock "display_wall" || return 1
-  if ! has_cooler; then
-    echo "NO-COOLER" > "$CACHE_DIR/cooler_info.txt"
-    echo "unsupported" > "$CACHE_DIR/cooler.status"
-    release_wall_lock "display_wall"
-    return
-  fi
-  if [ "$TEMP" -ge 48 ]; then
-    set_prop system peak_refresh_rate 60
-    set_prop system min_refresh_rate 60
-    echo "CAP-60HZ ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  elif [ "$TEMP" -ge 44 ]; then
-    set_prop system peak_refresh_rate 60
-    set_prop system min_refresh_rate 60
-    echo "GUARD-60HZ ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  else
-    echo "PASS-${REFRESH}HZ ${TEMP}C" > "$CACHE_DIR/cooler_info.txt"
-  fi
-  release_wall_lock "display_wall"
-}
-
-run_mod() {
-  name=$1
-  shift
-  mkdir -p "$CACHE_DIR"
-  if ! is_mod_allowed_in_mode "$name"; then
-    echo "skipped" > "$CACHE_DIR/$name.status" 2>/dev/null
-    return 0
-  fi
-  (
-    echo "updating" > "$CACHE_DIR/$name.status" 2>/dev/null
-    "$@" >/dev/null 2>&1
-    echo "done" > "$CACHE_DIR/$name.status" 2>/dev/null
-  ) &
-}
-
-get_icon() {
-  s=$(cat "$CACHE_DIR/$1.status" 2>/dev/null)
-  if [ "$s" = "done" ]; then printf "${GRN}[√]${RST}"
-  elif [ "$s" = "updating" ]; then printf "${YLW}[O]${RST}"
-  elif [ "$s" = "skipped" ]; then printf "${WHT}[-]${RST}"
-  elif [ "$s" = "unsupported" ]; then printf "${RED}[X]${RST}"
-  else printf "${WHT}[ ]${RST}"; fi
-}
-
-fit_text() {
-  STR="$1"
-  MAX_LEN="$2"
-  if [ "${#STR}" -gt "$MAX_LEN" ] && [ "$MAX_LEN" -gt 3 ]; then
-    printf "%.*s.." "$((MAX_LEN - 2))" "$STR"
-  else
-    printf "%s" "$STR"
-  fi
+refresh_net_cache() {
+  CACHED_NET=$(detect_net_type)
+  CACHED_VPN=$(check_vpn_active)
+  CACHED_WIFI=$(read_wifi_info)
 }
 
 draw_ui() {
-  TEMP=$1; RAM=$2; FPS=$3; PING=$4; WIFI_INFO=$5; UPD_COUNT=$6; UPD_LIST=$7
-  WIFI_MODE=$(cat "$CACHE_DIR/wifi_mode.txt" 2>/dev/null)
-  COOLER_INFO=$(cat "$CACHE_DIR/cooler_info.txt" 2>/dev/null)
-  PROXY_SIG=$(cat "$PROXY_DIR/signal.txt" 2>/dev/null)
-  NET_TYPE=$(cat "$CACHE_DIR/net_type.txt" 2>/dev/null)
-  LAST_SUM=$(cat "$CACHE_DIR/last_summary.txt" 2>/dev/null)
+  AVAIL_MB=$(read_mem_available_mb)
+  T_INFO=$(read_temp_info)
+  T_VAL="${T_INFO%%:*}"
+  T_SRC="${T_INFO#*:}"
+  PING=$(cat "$CACHE_DIR/ping.txt" 2>/dev/null)
+  THERM=$(cat "$CACHE_DIR/thermal.txt" 2>/dev/null)
+  W_POL=$(cat "$CACHE_DIR/wifi_policy.txt" 2>/dev/null)
 
-  TERM_W=$(get_term_width)
-  BOX_W=$((TERM_W - 2))
-  [ "$BOX_W" -lt 44 ] && BOX_W=44
-  INNER_W=$((BOX_W - 2))
-
-  HLINE=$(printf '%*s' "$INNER_W" '' | tr ' ' '━')
-  TOP="┏${HLINE}┓"
-  MID="┣${HLINE}┫"
-  BOT="┗${HLINE}┛"
-
-  PERC=$((FPS * 100 / 60))
-  [ "$PERC" -gt 100 ] && PERC=100
-  [ "$PERC" -lt 0 ] && PERC=0
-  FILL=$((PERC / 10))
-  [ "$FILL" -gt 10 ] && FILL=10
-  [ "$FILL" -lt 0 ] && FILL=0
-  BAR=$(printf "%${FILL}s" | tr ' ' '█')
-  EBAR=$(printf "%$((10 - FILL))s" | tr ' ' '░')
-
-  if [ "$PING" -eq 0 ]; then PC=$YLW; PS="CHK"
-  elif [ "$PING" -le 40 ]; then PC=$GRN; PS="OK"
-  elif [ "$PING" -le 80 ]; then PC=$YLW; PS="MID"
-  else PC=$RED; PS="HI"; fi
-
-  print_box_line() {
-    COL_START="$1"
-    COL_END="$2"
-    RAW="$3"
-    CLIP=$(fit_text "$RAW" "$INNER_W")
-    PAD=$((INNER_W - ${#CLIP}))
-    [ "$PAD" -lt 0 ] && PAD=0
-    printf "${CYN}┃${RST}${COL_START}%s%*s${COL_END}${CYN}┃${RST}\n" "$CLIP" "$PAD" ""
-  }
-
-  clear
-  echo -e "${CYN}${TOP}${RST}"
-  print_box_line "${WHT}" "${RST}" "v3.1 | $WORK_MODE | $BRAND $MODEL ($BOARD) | R:$ROOTED"
-  echo -e "${CYN}${MID}${RST}"
-  print_box_line "${WHT}" "${RST}" "[O]=Upd [√]=Done [-]=Skip [X]=NoSup | $NET_TYPE"
-  echo -e "${CYN}${MID}${RST}"
-
-  print_row() {
-    icon=$(get_icon "$1")
-    txt=$(fit_text "$2" "$((INNER_W - 5))")
-    pad=$((INNER_W - ${#txt} - 5))
-    [ "$pad" -lt 0 ] && pad=0
-    printf "${CYN}┃${RST} %b %s%*s ${CYN}┃${RST}\n" "$icon" "$txt" "$pad" ""
-  }
-
-  print_row local_vpn "proxy : $PROXY_SIG"
-  print_row anti_malware "anti malware"
-  print_row bg_killer "bg killer"
-  print_row anti_lag "anti lag"
-  print_row block_ads "block ads"
-  print_row ping_boost "ping ${PING}ms [$PS]"
-  print_row wifi_boost "wifi : $WIFI_MODE ($WIFI_INFO)"
-  print_row dns_boost "dns turbo"
-  print_row cpu_gpu "cpu/gpu $MAX_CPU% ${REFRESH}Hz"
-  print_row ram_boost "ram free ${RAM}MB"
-  print_row thermal "thermal : $COOLER_INFO"
-  print_row game_loader "game loader"
-  print_row map_gen "map gen"
-  print_row cache_clean "cache clean"
-  print_row cooler "cooler : $COOLER_INFO"
-  echo -e "${CYN}${MID}${RST}"
-
-  if [ "$UPD_COUNT" -gt 0 ]; then
-    print_box_line "${YLW}" "${RST}" "UPD ($UPD_COUNT) : $UPD_LIST"
-  else
-    print_box_line "${GRN}" "${RST}" "DONE (0) : $WORK_MODE - $BOOST_POWER"
-  fi
-  print_box_line "${PC}" "${RST}" "${BAR}${EBAR} $PERC% FPS:$FPS | ${RAM}MB | ${TEMP}C"
-  print_box_line "${WHT}" "${RST}" "LAST : $LAST_SUM"
-  echo -e "${CYN}${BOT}${RST}"
+  printf "\033[H\033[J"
+  echo -e "${CYN}+----------------------------------------------------+${RST}"
+  printf "${CYN}|${RST} ${WHT}%-50s${RST} ${CYN}|${RST}\n" "BOOST v3.4 | $WORK_MODE | $BRAND $MODEL | AUTH:$AUTH_MODE"
+  printf "${CYN}|${RST} %-50s ${CYN}|${RST}\n" "NET:$CACHED_NET | VPN:$CACHED_VPN | HZ:$TARGET_HZ | RAM:${AVAIL_MB}MB"
+  printf "${CYN}|${RST} %-50s ${CYN}|${RST}\n" "TEMP:${T_VAL}C($T_SRC) | PING:${PING:-?}ms | WIFI:$CACHED_WIFI"
+  echo -e "${CYN}+----------------------------------------------------+${RST}"
+  for mod in $MODULES; do
+    IC=$(icon_for "$mod")
+    EXTRA=""
+    case "$mod" in
+      thermal_guard) EXTRA="${THERM:-n/a}" ;;
+      wifi_policy) EXTRA="${W_POL:-n/a}" ;;
+      ping_probe) EXTRA="${PING:-?}ms@$PING_TARGET" ;;
+      game_compile) EXTRA="games.txt" ;;
+      bg_limit) EXTRA="bg_targets.txt" ;;
+      cache_clean) EXTRA="manual/daily" ;;
+    esac
+    printf "${CYN}|${RST} %b %-18s %-25s ${CYN}|${RST}\n" "$IC" "$mod" "$EXTRA"
+  done
+  echo -e "${CYN}+----------------------------------------------------+${RST}"
+  echo -e "${WHT}Ctrl+C untuk STOP & restore | cfg: $STATE_DIR${RST}"
 }
 
-termux-wake-lock 2>/dev/null
-ping -c 1 -W 1 127.0.0.1 >/dev/null 2>&1
+run_mod_once() {
+  NAME="$1"
+  FUNC="$2"
+  set_status "$NAME" "updating"
+  draw_ui
+  "$FUNC"
+  RC=$?
+  case "$RC" in
+    0) set_status "$NAME" "done" ;;
+    2) set_status "$NAME" "skipped" ;;
+    3) set_status "$NAME" "unsupported" ;;
+    *) set_status "$NAME" "failed" ;;
+  esac
+  draw_ui
+}
+
+bootstrap_once
+refresh_net_cache
+
+run_mod_once "package_verifier" "mod_package_verifier"
+run_mod_once "private_dns" "mod_private_dns"
+run_mod_once "block_ads" "mod_block_ads"
+run_mod_once "wifi_policy" "mod_wifi_policy"
+run_mod_once "display_boost" "mod_display_boost"
+run_mod_once "ram_trim" "mod_ram_trim"
+run_mod_once "bg_limit" "mod_bg_limit"
+run_mod_once "game_compile" "mod_game_compile"
+run_mod_once "map_preload" "mod_map_preload"
+run_mod_once "sensor_info" "mod_sensor_info"
+run_mod_once "audio_info" "mod_audio_info"
+run_mod_once "cache_clean" "mod_cache_clean"
+
 CYCLE=0
-MAX_JOBS=3
-
 while true; do
-  TEMP=$(read_temp)
-  RAM=$(read_ram_free)
-  FPS=$(calc_fps "$TEMP")
-  PING=$(read_ping)
-  WIFI_INFO=$(read_wifi)
-  NET_TYPE=$(detect_net_type)
-  echo "$NET_TYPE" > "$CACHE_DIR/net_type.txt"
   CYCLE=$((CYCLE + 1))
-
-  TASKS="local_vpn:mod_local_vpn anti_malware:mod_anti_malware bg_killer:mod_bg_killer anti_lag:mod_anti_lag block_ads:mod_block_ads ping_boost:mod_ping_boost wifi_boost:mod_wifi_boost:$TEMP cpu_gpu:mod_cpu_gpu ram_boost:mod_ram_boost thermal:mod_thermal:$TEMP dns_boost:mod_dns_boost sensor:mod_sensor_boost audio:mod_audio_boost game_loader:mod_game_loader map_gen:mod_map_gen cooler:mod_cooler:$TEMP"
-  if [ $((CYCLE % 4)) -eq 0 ]; then
-    TASKS="$TASKS cache_clean:mod_cache_clean"
+  run_mod_once "ping_probe" "mod_ping_probe"
+  run_mod_once "thermal_guard" "mod_thermal_guard"
+  if [ $((CYCLE % 3)) -eq 0 ]; then
+    refresh_net_cache
   fi
-
-  for entry in $TASKS; do
-    while [ "$(jobs -p 2>/dev/null | wc -l)" -ge "$MAX_JOBS" ]; do
-      check_abort
-      sleep 0.2
-    done
-    name=$(echo "$entry" | cut -d: -f1)
-    func=$(echo "$entry" | cut -d: -f2)
-    arg1=$(echo "$entry" | cut -d: -f3)
-    if [ -z "$arg1" ]; then run_mod "$name" "$func"
-    else run_mod "$name" "$func" "$arg1"; fi
-    sleep 0.1
-  done
-
-  while true; do
-    check_abort
-    UPD_COUNT=0
-    UPD_LIST=""
-    for f in "$CACHE_DIR"/*.status; do
-      [ -e "$f" ] || continue
-      s=$(cat "$f" 2>/dev/null)
-      if [ "$s" = "updating" ]; then
-        UPD_COUNT=$((UPD_COUNT + 1))
-        name=$(basename "$f" .status)
-        if [ -z "$UPD_LIST" ]; then UPD_LIST="$name"; else UPD_LIST="$UPD_LIST, $name"; fi
-      fi
-    done
-    draw_ui "$TEMP" "$RAM" "$FPS" "$PING" "$WIFI_INFO" "$UPD_COUNT" "$UPD_LIST"
-    [ "$UPD_COUNT" -eq 0 ] && break
-    sleep 0.25
-  done
-
-  SUMMARY_TXT="#$CYCLE $WORK_MODE ${PING}ms ${TEMP}C"
-  echo "$SUMMARY_TXT" > "$CACHE_DIR/last_summary.txt"
-  log_msg "cycle #$CYCLE complete: ping=${PING}ms temp=${TEMP}C ram=${RAM}MB net=$NET_TYPE"
-  echo -e "${GRN}[$(date +%T)] $SUMMARY_TXT | Free ${RAM}MB${RST}"
-  echo -e "${WHT}>> Press [ENTER] to STOP <<${RST}"
-  if read -t 2.5; then
-    restore_defaults
-    echo -e "${GRN}✔ STOP Secured${RST}"
-    exit 0
-  fi
+  draw_ui
+  sleep "$MONITOR_INTERVAL"
 done
